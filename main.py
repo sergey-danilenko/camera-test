@@ -2,13 +2,13 @@ import logging
 import time
 import argparse
 import multiprocessing as mp
+from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, List, NamedTuple
 
 import cv2
 import numpy as np
 from cv2.typing import MatLike
-
 
 logger = logging.getLogger(__name__)
 
@@ -54,33 +54,42 @@ class FilterType(Enum):
     SHARPEN = (cv2_sharpen, "Sharpening")
     CONTRASTED = (cv2_adjusted_frame, "Contrasting")
 
-    def __init__(self, func: Callable[[np.ndarray], np.ndarray], description: str):
+    def __init__(self, func: Callable[[MatLike], MatLike], description: str):
         self.func = func
         self.description = description
 
-    def apply(self, frame: np.ndarray) -> np.ndarray:
+    def apply(self, frame: MatLike) -> MatLike:
         return self.func(frame)
 
 
-FILTERS: List[FilterType] = list(FilterType)
+Filters = List[FilterType]
+
+
+def _get_filters() -> Filters:
+    return list(FilterType)
 
 
 class FilterManager:
-    def __init__(self):
+    def __init__(self) -> None:
         self.index = 0
+        self._filters = _get_filters()
 
-    def set_filter(self, idx: int):
-        if 0 <= idx < len(FILTERS):
+    @property
+    def filters(self) -> Filters:
+        return self._filters
+
+    def set_filter(self, idx: int) -> None:
+        if 0 <= idx < len(self._filters):
             self.index = idx
 
-    def apply(self, frame: np.ndarray) -> np.ndarray:
-        return FILTERS[self.index].apply(frame)
+    def apply(self, frame: MatLike) -> MatLike:
+        return self._filters[self.index].apply(frame)
 
     def name(self) -> str:
-        return FILTERS[self.index].name
+        return self._filters[self.index].name
 
     def description(self) -> str:
-        return FILTERS[self.index].description
+        return self._filters[self.index].description
 
 
 class FPS:
@@ -107,17 +116,32 @@ class Colors(NamedTuple):
 
 
 class HUD:
-    def __init__(self):
-        self._font = cv2.FONT_HERSHEY_SIMPLEX
-        self._font_thickness = 1
-        self._font_scale_fps = 0.3
-        self._font_scale_list = 0.3
-        self._color = Colors.black
-        self._selected_color = Colors.red
-        self._fps_color = Colors.green
-        self._line = cv2.FILLED
+    def __init__(
+        self,
+        font: int = cv2.FONT_HERSHEY_SIMPLEX,
+        font_thickness: int = 1,
+        font_scale_fps: int = 0.3,
+        font_scale_list: int = 0.3,
+        color: Colors = Colors.black,
+        selected_color: Colors = Colors.red,
+        fps_color: Colors = Colors.green,
+        line: int = cv2.FILLED,
+    ):
+        self._font = font
+        self._font_thickness = font_thickness
+        self._font_scale_fps = font_scale_fps
+        self._font_scale_list = font_scale_list
+        self._color = color
+        self._selected_color = selected_color
+        self._fps_color = fps_color
+        self._line = line
 
-    def draw(self, img: np.ndarray, fps: float, manager) -> np.ndarray:
+    def draw(
+        self,
+        img: np.ndarray,
+        fps: float,
+        manager: FilterManager,
+    ) -> np.ndarray:
         h, w = img.shape[:2]
         self._put_text(
             img,
@@ -126,7 +150,7 @@ class HUD:
         )
 
         y0 = 50
-        for i, flt in enumerate(FILTERS):
+        for i, flt in enumerate(manager.filters):
             txt = f"{i + 1}: {flt.description}"
             color = self._selected_color if i == manager.index else self._color
             self._put_text(
@@ -144,7 +168,7 @@ class HUD:
         img: np.ndarray,
         text: str,
         org: tuple[int, int],
-        color: tuple[int, int, int] = None,
+        color: Colors = None,
         scale: float = None,
     ):
         cv2.putText(
@@ -155,46 +179,111 @@ class HUD:
             scale or self._font_scale_fps,
             color or self._fps_color,
             self._font_thickness,
-            self._line
+            self._line,
         )
 
 
-def process_worker(q_in: mp.Queue, q_out: mp.Queue, filter_idx: mp.Value):
-    while True:
-        frame = q_in.get()
-        if frame is None:
-            break
-        idx = filter_idx.value
-        out = FILTERS[idx].apply(frame)
-        q_out.put((out, idx))
+class Worker:
+    def __init__(self, filters: Filters):
+        self._filters = filters
+
+    def process(
+        self,
+        q_in: mp.Queue,
+        q_out: mp.Queue,
+        filter_idx: mp.Value,
+    ) -> None:
+        while True:
+            frame = q_in.get()
+            if frame is None:
+                break
+            idx = filter_idx.value
+            out = self._filters[idx].apply(frame)
+            q_out.put((out, idx))
+
+
+def _show_in_console(filters: Filters) -> None:
+    print("Доступные фильтры:")
+    for i, flt in enumerate(filters):
+        print(f"  {i + 1}: {flt.description}")
+    print(
+        f"Нажмите 1..{len(filters)} для переключения фильтров, q для выхода")
+
+
+@dataclass
+class Camera:
+    id: int = 0
+    width: int = 640
+    height: int = 480
 
 
 class VideoPipeline:
-    def __init__(self, camera: int = 0, width: int = 0, height: int = 0):
+    def __init__(
+        self,
+        camera: Camera,
+        name: str = "Test VideoPipeline"
+    ):
         self.camera = camera
-        self.width = width
-        self.height = height
+        self.name = name
+        self._ctx = mp.get_context("spawn")
+        self._q_in = self._ctx.Queue(maxsize=3)
+        self._q_out = self._ctx.Queue(maxsize=3)
 
-        self.ctx = mp.get_context("spawn")
-        self.q_in = self.ctx.Queue(maxsize=3)
-        self.q_out = self.ctx.Queue(maxsize=3)
+        self._filter_idx = mp.Value('i', 0)
+        self._manager = FilterManager()
+        self._hud = HUD()
+        self._worker = Worker(self._manager.filters)
 
-        self.filter_idx = mp.Value('i', 0)
-        self.proc = self.ctx.Process(
-            target=process_worker,
-            args=(self.q_in, self.q_out, self.filter_idx),
+        self._proc = self._ctx.Process(
+            target=self._worker.process,
+            args=(self._q_in, self._q_out, self._filter_idx),
             daemon=True,
         )
-        self.manager = FilterManager()
-        self.hud = HUD()
+
+    def _show(self, cap: cv2.VideoCapture):
+        fps = FPS()
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                continue
+            try:
+                self._q_in.put_nowait(frame)
+            except Exception as e:
+                logger.warning("Не удалось положить кадр в очередь: %s", e)
+
+            try:
+                out, idx = self._q_out.get_nowait()
+                self._manager.set_filter(idx)
+            except Exception as e:
+                logger.warning(
+                    "Не удалось получить кадр из очереди q_out: %s", e,
+                )
+                continue
+
+            f = fps.tick()
+            out = self._hud.draw(out, f, self._manager)
+            cv2.imshow(self.name, out)
+
+            k = cv2.waitKey(1) & 0xFF
+            if k == ord('q'):
+                logger.info("Выход 'q'")
+                break
+            elif 49 <= k <= 49 + len(self._manager.filters) - 1:
+                new_idx = k - 49
+                self._filter_idx.value = new_idx
+                logger.info(
+                    "Выбран фильтр: %s",
+                    self._manager.filters[new_idx].description,
+                )
+                self._manager.set_filter(new_idx)
 
     def run(self):
         try:
-            cap = cv2.VideoCapture(self.camera, cv2.CAP_ANY)
-            if self.width:
-                cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
-            if self.height:
-                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+            cap = cv2.VideoCapture(self.camera.id, cv2.CAP_ANY)
+            if self.camera.width:
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.camera.width)
+            if self.camera.height:
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.camera.height)
 
             if not cap.isOpened():
                 logger.error("Не удалось открыть камеру")
@@ -203,57 +292,18 @@ class VideoPipeline:
             logger.exception("Ошибка при инициализации камеры: %s", e)
             return 1
 
-        print("Доступные фильтры:")
-        for i, flt in enumerate(FILTERS):
-            print(f"  {i+1}: {flt.description}")
-        print(f"Нажмите 1..{len(FILTERS)} для переключения фильтров, q для выхода")
+        _show_in_console(self._manager.filters)
 
-        self.proc.start()
-        fps = FPS()
-        win = "OpenCV Pipeline (multiprocess)"
-        cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+        self._proc.start()
+        cv2.namedWindow(self.name, cv2.WINDOW_NORMAL)
 
         try:
-            while True:
-                ok, frame = cap.read()
-                if not ok:
-                    continue
-                try:
-                    self.q_in.put_nowait(frame)
-                except Exception as e:
-                    logger.warning("Не удалось положить кадр в очередь: %s", e)
-
-                try:
-                    out, idx = self.q_out.get_nowait()
-                    self.manager.set_filter(idx)
-                except Exception as e:
-                    logger.warning(
-                        "Не удалось получить кадр из очереди q_out: %s", e,
-                    )
-                    continue
-
-                f = fps.tick()
-                out = self.hud.draw(out, f, self.manager)
-                cv2.imshow(win, out)
-
-                k = cv2.waitKey(1) & 0xFF
-                if k == ord('q'):
-                    logger.info("Выход 'q'")
-                    break
-                elif 49 <= k <= 49 + len(FILTERS) - 1:
-                    new_idx = k - 49
-                    self.filter_idx.value = new_idx
-                    logger.info(
-                        "Выбран фильтр: %s",
-                        FILTERS[new_idx].description,
-                    )
-                    self.manager.set_filter(new_idx)
-
+            self._show(cap)
         except KeyboardInterrupt:
             logger.info("Exit with: (Ctrl+C)")
         finally:
             try:
-                self.q_in.put_nowait(None)
+                self._q_in.put_nowait(None)
             except Exception as e:
                 logger.warning(
                     "Не удалось положить сигнал завершения в очередь q_in: %s",
@@ -261,18 +311,24 @@ class VideoPipeline:
                 )
             cap.release()
             cv2.destroyAllWindows()
-            self.proc.join(timeout=1)
-            if self.proc.is_alive():
-                self.proc.terminate()
+            self._proc.join(timeout=1)
+            if self._proc.is_alive():
+                self._proc.terminate()
         return 0
 
 
-def parse_args(argv: List[str]):
-    p = argparse.ArgumentParser(description="OpenCV мультипроцессный видеопайплайн с фильтрами")
+def get_camera(argv: List[str]) -> Camera:
+    p = argparse.ArgumentParser()
     p.add_argument("--camera", type=int, default=0, help="Индекс камеры (по умолчанию 0)")
-    p.add_argument("--width", type=int, default=0, help="Желаемая ширина кадра")
-    p.add_argument("--height", type=int, default=0, help="Желаемая высота кадра")
-    return p.parse_args(argv)
+    p.add_argument("--width", type=int, default=0, help="Ширина кадра")
+    p.add_argument("--height", type=int, default=0, help="Высота кадра")
+
+    args = p.parse_args(argv)
+    return Camera(
+        id=args.camera,
+        width=args.width,
+        height=args.height,
+    )
 
 
 def main(argv: List[str]) -> int:
@@ -281,8 +337,7 @@ def main(argv: List[str]) -> int:
         format='[%(asctime)s] [%(levelname)s] %(message)s',
     )
 
-    args = parse_args(argv)
-    pipeline = VideoPipeline(args.camera, args.width, args.height)
+    pipeline = VideoPipeline(camera=get_camera(argv))
     logger.info("App started...\n")
     res = pipeline.run()
     logger.info("\n\nApp stopped...")
@@ -292,4 +347,5 @@ def main(argv: List[str]) -> int:
 
 if __name__ == "__main__":
     import sys
+
     raise SystemExit(main(sys.argv[1:]))
